@@ -2,11 +2,12 @@
 Unicode true
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !define APP "Rusty Mirror"
 !define EXE "Rusty Mirror.exe"
 !ifndef VERSION
-  !define VERSION "3.0.0"
+  !define VERSION "3.1.0"
 !endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyMirror"
 
@@ -68,6 +69,12 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 30000
+  ; the in-app updater runs "Setup.exe /S /LAUNCH": reopen the app when done
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/LAUNCH" $R1
+  IfErrors +2 0
+    Exec '"$INSTDIR\${EXE}"'
 SectionEnd
 
 Section "Uninstall"
