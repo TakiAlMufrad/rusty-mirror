@@ -1,0 +1,45 @@
+diff --git a/lib/mdnsd/mdnsd.c b/lib/mdnsd/mdnsd.c
+index 97a1ba6..4788c44 100644
+--- a/lib/mdnsd/mdnsd.c
++++ b/lib/mdnsd/mdnsd.c
+@@ -368,7 +368,18 @@ static uint32_t mdns_get_default_ipv4(void)
+     }
+     
+     if (dwRetVal == NO_ERROR) {
++        /*
++         * VPN / virtual LAN adapters (e.g. Radmin VPN) can be listed first and
++         * have a gateway, so do not just take the first match.  Prefer the
++         * adapter that owns the best default route (a routing table lookup,
++         * nothing is sent), then one with a private LAN address, then the first.
++         */
+         PIP_ADAPTER_ADDRESSES pCurr = pAddresses;
++        DWORD best_index = 0;
++        int best_score = -1;
++        if (GetBestInterface(0x08080808, &best_index) != NO_ERROR) {
++            best_index = 0;
++        }
+         while (pCurr) {
+             // Precise target filters to bypass the Hyper-V virtual adapter loopback capture
+             if (pCurr->OperStatus == IfOperStatusUp && 
+@@ -381,8 +392,19 @@ static uint32_t mdns_get_default_ipv4(void)
+                 
+                 if (pCurr->FirstUnicastAddress != NULL) {
+                     struct sockaddr_in *sockaddr_ipv4 = (struct sockaddr_in *)pCurr->FirstUnicastAddress->Address.lpSockaddr;
+-                    addr = sockaddr_ipv4->sin_addr.s_addr;
+-                    break; 
++                    uint32_t host = ntohl(sockaddr_ipv4->sin_addr.s_addr);
++                    int score = 0;
++                    if ((host >> 16) == 0xC0A8 || (host >> 24) == 10 || (host >> 20) == 0xAC1) {
++                        score += 1;
++                    }
++                    if (best_index && pCurr->IfIndex == best_index &&
++                        (pCurr->IfType == IF_TYPE_ETHERNET_CSMACD || pCurr->IfType == IF_TYPE_IEEE80211)) {
++                        score += 2;
++                    }
++                    if (score > best_score) {
++                        best_score = score;
++                        addr = sockaddr_ipv4->sin_addr.s_addr;
++                    }
+                 }
+             }
+             pCurr = pCurr->Next;

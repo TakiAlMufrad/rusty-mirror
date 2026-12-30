@@ -1,0 +1,44 @@
+diff --git a/renderers/audio_renderer.c b/renderers/audio_renderer.c
+index e3b4620..5c612e5 100644
+--- a/renderers/audio_renderer.c
++++ b/renderers/audio_renderer.c
+@@ -33,6 +33,8 @@ static logger_t *logger = NULL;
+ const char * format[NFORMATS];
+ 
+ static const gchar *avdec_aac = "avdec_aac";
++static const gchar *fdk_aac = "fdkaacdec";
++static const gchar *aac_decoder = "avdec_aac";
+ static const gchar *avdec_alac = "avdec_alac";
+ static gboolean aac = FALSE;
+ static gboolean alac = FALSE;
+@@ -71,8 +73,8 @@ static const char aac_eld_caps[] ="audio/mpeg,mpegversion=(int)4,channels=(int)2
+ static gboolean check_plugins (void)
+ {
+     GstRegistry *registry = NULL;
+-    const gchar *needed[] = { "app", "libav", "playback", "autodetect", "videoparsersbad",  NULL};
+-    const gchar *gst[] = {"plugins-base", "libav", "plugins-base", "plugins-good", "plugins-bad", NULL};
++    const gchar *needed[] = { "app", "playback", "videoparsersbad",  NULL};
++    const gchar *gst[] = {"plugins-base", "plugins-base", "plugins-bad", NULL};
+     registry = gst_registry_get ();
+     gboolean ret = TRUE;
+     for (int i = 0; i < g_strv_length ((gchar **) needed); i++) {
+@@ -140,6 +142,10 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
+     logger = render_logger;
+     
+     aac = check_plugin_feature (avdec_aac);
++    if (!aac && check_plugin_feature (fdk_aac)) {
++        aac = TRUE;
++        aac_decoder = fdk_aac;
++    }
+     alac = check_plugin_feature (avdec_alac);
+ 
+     for (int i = 0; i < NFORMATS ; i++) {
+@@ -150,7 +156,7 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
+         switch (i) {
+         case 0:    /* AAC-ELD */
+         case 2:    /* AAC-LC */
+-            if (aac) g_string_append(launch, "avdec_aac ! ");
++            if (aac) { g_string_append(launch, aac_decoder); g_string_append(launch, " ! "); }
+             break;
+         case 1:    /* ALAC */
+             if (alac) g_string_append(launch, "avdec_alac ! ");

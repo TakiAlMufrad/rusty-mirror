@@ -1,0 +1,26 @@
+RUSTY MIRROR
+See and control your Android phone, or see your iPhone, from this PC.
+Everything runs locally. Open it from the Start menu or Windows search.
+
+FIRST LAUNCH
+The app downloads its Android engine (about 11 MB) from GitHub once.
+iPhone support is a separate download (about 11 MB) on the iPhone page.
+Both are checked against a built-in fingerprint before they're used.
+
+ANDROID (full control)
+1. On the phone: Settings > Developer options > turn on "USB debugging".
+2. Plug the phone in with a DATA cable (some cables only charge).
+3. Tap "Allow" on the phone (tick "Always allow"), then press "Mirror".
+Wi-Fi: plug in once and press "Go wireless". Next time press "Connect again".
+
+IPHONE / IPAD (view only, AirPlay)
+1. iPhone page > "Start receiver".
+2. iPhone on the same Wi-Fi > Control Center > Screen Mirroring > pick this PC.
+- The first time, Windows asks to allow network access: click Allow.
+- If the iPhone can't see the PC, set your network to "Private".
+
+CLOSING
+Closing the window stops everything: mirror windows, adb and the receiver.
+
+Uninstall from Settings > Apps. It also removes the downloaded engines.
+Source and licences: https://github.com/TakiAlMufrad/rusty-mirror
