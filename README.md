@@ -31,6 +31,6 @@ The engine archives (`engine-win64.zip`, `iphone-win64.zip`) live in the `compon
 
 ## Credits
 
-scrcpy (Apache 2.0), UxPlay (GPL v3), GStreamer (LGPL), FDK AAC, OpenSSL, Inter (SIL OFL), Phosphor icons (MIT). The interface follows the [unslop](https://github.com/heydamir/unslop) guidelines by Damir Sokolovsky (CC BY 4.0).
+scrcpy (Apache 2.0), UxPlay (GPL v3), GStreamer (LGPL), FDK AAC, OpenSSL, Inter (SIL OFL), Phosphor icons (MIT).
 
 Rusty Mirror's own code is MIT licensed.
