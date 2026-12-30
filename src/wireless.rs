@@ -16,19 +16,117 @@ pub struct Found {
     pub serial: Option<String>,
 }
 
-/// One `adb mdns services` line: (instance, service, addr)
-pub fn mdns_services() -> Vec<(String, String, String)> {
-    let (_, out) = crate::adb(&["mdns", "services"], Duration::from_secs(6));
-    out.lines()
-        .filter_map(|l| {
-            let p: Vec<&str> = l.split_whitespace().collect();
-            if p.len() >= 3 && p[1].starts_with("_adb") && p[2].contains(':') {
-                Some((p[0].to_string(), p[1].trim_end_matches('.').to_string(), p[2].to_string()))
-            } else {
-                None
+/// Our own mDNS listener (all network adapters), started once and kept running so it
+/// builds a live picture of phones announcing Wireless debugging. adb's built-in mDNS is
+/// unreliable on Windows (VPN adapters, missing firewall rule), so we don't depend on it.
+fn browser() -> &'static Mutex<Vec<(String, String, String, Instant)>> {
+    static SEEN: std::sync::OnceLock<Mutex<Vec<(String, String, String, Instant)>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| {
+        if let Ok(d) = mdns_sd::ServiceDaemon::new() {
+            for ty in ["_adb-tls-pairing._tcp.local.", "_adb-tls-connect._tcp.local.", "_adb._tcp.local."] {
+                if let Ok(rx) = d.browse(ty) {
+                    let svc = ty.trim_end_matches(".local.").to_string();
+                    std::thread::spawn(move || {
+                        while let Ok(ev) = rx.recv() {
+                            match ev {
+                                mdns_sd::ServiceEvent::ServiceResolved(info) => {
+                                    let inst = info.get_fullname().split('.').next().unwrap_or("").to_string();
+                                    let port = info.get_port();
+                                    for ip in info.get_addresses() {
+                                        if let std::net::IpAddr::V4(v4) = ip {
+                                            let addr = format!("{v4}:{port}");
+                                            let mut seen = browser().lock().unwrap();
+                                            seen.retain(|(i, s, _, _)| !(i == &inst && s == &svc));
+                                            seen.push((inst.clone(), svc.clone(), addr, Instant::now()));
+                                        }
+                                    }
+                                }
+                                mdns_sd::ServiceEvent::ServiceRemoved(_, full) => {
+                                    let inst = full.split('.').next().unwrap_or("").to_string();
+                                    browser().lock().unwrap().retain(|(i, s, _, _)| !(i == &inst && s == &svc));
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
             }
-        })
-        .collect()
+            std::mem::forget(d); // keep the daemon alive for the whole run
+        }
+        Mutex::new(Vec::new())
+    })
+}
+
+/// Start listening early (call at startup) so results are ready when the user looks.
+pub fn start_listening() {
+    let _ = browser();
+}
+
+/// (instance, service, addr) from our own listener plus `adb mdns services`.
+pub fn mdns_services() -> Vec<(String, String, String)> {
+    let mut v: Vec<(String, String, String)> = browser()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, _, t)| t.elapsed() < Duration::from_secs(600))
+        .map(|(i, s, a, _)| (i.clone(), s.clone(), a.clone()))
+        .collect();
+    let (_, out) = crate::adb(&["mdns", "services"], Duration::from_secs(6));
+    for l in out.lines() {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        if p.len() >= 3 && p[1].starts_with("_adb") && p[2].contains(':') {
+            let e = (p[0].to_string(), p[1].trim_end_matches('.').to_string(), p[2].to_string());
+            if !v.iter().any(|x| x.0 == e.0 && x.1 == e.1) {
+                v.push(e);
+            }
+        }
+    }
+    v
+}
+
+/// Wireless debugging picks a random port. If mDNS can't see it, find it by trying the
+/// ports Android uses on that phone (closed ports answer instantly on a LAN).
+pub fn find_adb_port(host: &str) -> Vec<String> {
+    let Ok(ip) = host.parse::<Ipv4Addr>() else { return Vec::new() };
+    let open = Arc::new(Mutex::new(Vec::new()));
+    let ports: Vec<u16> = (30000..=50000).collect();
+    let mut hs = Vec::new();
+    for chunk in ports.chunks(80) {
+        let chunk = chunk.to_vec();
+        let open = open.clone();
+        hs.push(std::thread::spawn(move || {
+            for p in chunk {
+                if TcpStream::connect_timeout(&SocketAddr::from((ip, p)), Duration::from_millis(250)).is_ok() {
+                    open.lock().unwrap().push(format!("{ip}:{p}"));
+                }
+            }
+        }));
+    }
+    for h in hs {
+        let _ = h.join();
+    }
+    let v = open.lock().unwrap().clone();
+    v
+}
+
+/// After pairing: connect to the phone at `host`, by mDNS first, then by port search.
+pub fn connect_after_pair(host: &str, status: &dyn Fn(&str)) -> Option<String> {
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until {
+        if let Some((_, _, a)) = mdns_services().into_iter().find(|(_, s, a)| s.starts_with("_adb-tls-connect") && a.starts_with(&format!("{host}:"))) {
+            if crate::try_connect(&a).is_ok() {
+                return Some(a);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    status("Looking for the phone's connection port...");
+    for a in find_adb_port(host) {
+        if crate::try_connect(&a).is_ok() {
+            return Some(a);
+        }
+    }
+    None
 }
 
 /// "adb-R58N12ABCD-xYz12" -> "R58N12ABCD"
@@ -134,35 +232,42 @@ impl QrPair {
 /// Runs until paired, stopped or 3 minutes pass. Returns the address it connected to.
 pub fn qr_worker(name: String, pass: String, status: Arc<Mutex<String>>, stop: Arc<AtomicBool>) -> Result<String, String> {
     let set = |t: &str| *status.lock().unwrap() = t.to_string();
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(180);
     let mut pair_addr = None;
+    let mut hinted = false;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         if let Some((_, _, addr)) = mdns_services().into_iter().find(|(i, s, _)| i == &name && s.starts_with("_adb-tls-pairing")) {
             pair_addr = Some(addr);
             break;
         }
-        std::thread::sleep(Duration::from_millis(1200));
+        if !hinted && start.elapsed() > Duration::from_secs(25) {
+            hinted = true;
+            set("Still waiting. Phone and PC must be on the same Wi-Fi; if Windows asked about network access, allow it");
+        }
+        std::thread::sleep(Duration::from_millis(700));
     }
     if stop.load(Ordering::Relaxed) {
         return Err(String::new());
     }
-    let Some(addr) = pair_addr else { return Err("The code expired. Make a new one and scan again.".into()) };
+    let Some(addr) = pair_addr else { return Err("Couldn't see your phone on the network. Try Pair with a code below, or set your network to Private in Windows".into()) };
     set("Phone found, pairing...");
-    let (_, out) = crate::adb(&["pair", &addr, &pass], Duration::from_secs(20));
+    let mut out = String::new();
+    for _ in 0..3 {
+        let (_, o) = crate::adb(&["pair", &addr, &pass], Duration::from_secs(20));
+        out = o;
+        if out.to_lowercase().contains("successfully paired") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
     if !out.to_lowercase().contains("successfully paired") {
         return Err(format!("Pairing failed: {}", out.trim()));
     }
     set("Paired, connecting...");
     let host = addr.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_default();
-    let until = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < until {
-        if let Some((_, _, a)) = mdns_services().into_iter().find(|(_, s, a)| s.starts_with("_adb-tls-connect") && a.starts_with(&format!("{host}:"))) {
-            if crate::try_connect(&a).is_ok() {
-                return Ok(a);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1000));
+    match connect_after_pair(&host, &set) {
+        Some(a) => Ok(a),
+        None => Err("Paired, but couldn't connect. Keep Wireless debugging open on the phone and press Scan again above".into()),
     }
-    // adb often connects paired phones by itself
-    Ok(String::new())
 }
