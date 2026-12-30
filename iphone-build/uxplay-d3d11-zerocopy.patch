@@ -1,0 +1,16 @@
+diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
+index b6c1f1c..0ac63f9 100644
+--- a/renderers/video_renderer.c
++++ b/renderers/video_renderer.c
+@@ -392,7 +392,10 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+                 append_videoflip(launch, &videoflip[0], &videoflip[1]);
+                 g_string_append(launch, converter);
+                 g_string_append(launch, " ! ");
+-                g_string_append(launch, "videoscale ! ");
++                if (!strstr(converter, "d3d11") && !strstr(converter, "d3d12")) {
++                    /* videoscale only handles system memory: skip it on a GPU-only (zero-copy) path */
++                    g_string_append(launch, "videoscale ! ");
++                }
+                 if (jpeg_pipeline) {
+                     g_string_append(launch, " imagefreeze allow-replace=TRUE ! textoverlay name=metadata_overlay ! ");
+                 }
