@@ -26,7 +26,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const VERSION: &str = "3.1";
+const VERSION: &str = "3.1.1";
 
 // ---------- settings ----------
 #[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
