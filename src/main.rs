@@ -4,6 +4,8 @@
 //! Everything runs locally. USB and same-network Wi-Fi are both supported.
 
 mod setup;
+mod update;
+mod wireless;
 mod ui_kit;
 
 use eframe::egui::{self, Color32, Vec2};
@@ -24,7 +26,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const VERSION: &str = "3.0";
+const VERSION: &str = "3.1";
 
 // ---------- settings ----------
 #[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
@@ -68,13 +70,17 @@ struct Settings {
     buffer: u32,
     /// iPhone playback: 1 lowest delay (-vsync no), 2 smooth (timestamped)
     ios_smooth: u32,
+    /// Android video codec: 0 H.264, 1 H.265
+    codec: u32,
+    /// settings layout revision, for one-time migrations
+    rev: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             max_size: 1600,
-            bitrate: 8,
-            fps: 60,
+            bitrate: 12,
+            fps: 0,
             audio: true,
             screen_off: false,
             stay_awake: true,
@@ -98,6 +104,8 @@ impl Default for Settings {
             ios_autostart: false,
             buffer: 0,
             ios_smooth: 1,
+            codec: 0,
+            rev: 2,
         }
     }
 }
@@ -348,6 +356,10 @@ enum Msg {
     Mirror(String, String),
     AdbReady,
     Installed(&'static str, Result<(), String>),
+    Scan(Vec<wireless::Found>),
+    QrDone(Result<String, String>),
+    Latest(Option<String>),
+    UpdateFile(Result<PathBuf, String>),
     Ios(u64, String),
     Done,
 }
@@ -478,6 +490,12 @@ struct App {
     ios: Ios,
     dl: Option<(setup::Part, Arc<std::sync::atomic::AtomicU64>, Option<String>)>,
     logo: egui::TextureHandle,
+    scan: Option<Vec<wireless::Found>>,
+    scanning: bool,
+    qr: Option<wireless::QrPair>,
+    update_required: Option<String>,
+    update_dl: Option<(Arc<std::sync::atomic::AtomicU64>, Option<String>)>,
+    last_update_check: Instant,
 }
 
 impl App {
@@ -516,9 +534,21 @@ impl App {
             },
             hero_idx: 0,
             dl: None,
+            scan: None,
+            scanning: false,
+            qr: None,
+            update_required: None,
+            update_dl: None,
+            last_update_check: Instant::now(),
             logo: cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([96, 96], include_bytes!("../logo96.rgba")), egui::TextureOptions::LINEAR),
             ios: Ios { child: None, run: 0, status: IosStatus::Off, pin: String::new(), client: String::new(), engine_ok: uxplay_path().exists(), started: Instant::now() },
         };
+        if app.s.rev < 2 {
+            // 3.1: follow the phone's refresh rate instead of a 60 fps cap
+            app.s.fps = 0;
+            app.s.rev = 2;
+        }
+        app.check_update(&cc.egui_ctx);
         if app.s.ios_name.trim().is_empty() {
             app.s.ios_name = default_ios_name();
         }
@@ -609,6 +639,100 @@ impl App {
         });
         ui.add_space(12.0);
         ui.label(txt(&format!("From github.com/{} · checked against a built-in SHA-256 fingerprint", setup::REPO), 12.0, FAINT));
+    }
+
+    fn check_update(&mut self, ctx: &egui::Context) {
+        self.last_update_check = Instant::now();
+        if let Ok(t) = std::env::var("RM_FAKE_LATEST") {
+            let _ = self.tx.send(Msg::Latest(Some(t)));
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Latest(update::latest_tag()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context) {
+        let Some(tag) = self.update_required.clone() else { return };
+        let prog = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.update_dl = Some((prog.clone(), None));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateFile(update::download(&tag, prog)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning || !self.adb_ready {
+            return;
+        }
+        self.scanning = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Scan(wireless::scan()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_qr(&mut self, ctx: &egui::Context) {
+        if let Some(q) = self.qr.take() {
+            q.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let q = wireless::QrPair::new();
+        let (name, pass, status, stop) = (q.name.clone(), q.pass.clone(), q.status.clone(), q.stop.clone());
+        self.qr = Some(q);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let ctx2 = ctx.clone();
+        thread::spawn(move || {
+            let r = wireless::qr_worker(name, pass, status, stop);
+            let _ = tx.send(Msg::QrDone(r));
+            ctx2.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    fn page_update(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let tag = self.update_required.clone().unwrap_or_default();
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.22).max(40.0));
+            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(72.0))));
+            ui.add_space(20.0);
+            ui.label(heading("Update required", 28.0));
+            ui.add_space(6.0);
+            ui.label(txt(&format!("Rusty Mirror {} is out. This version ({}) can't be used anymore", tag.trim_start_matches('v'), update::CURRENT), 14.0, MUTED));
+            ui.add_space(24.0);
+            match &self.update_dl {
+                None => {
+                    if btn_big(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Update now").clicked() {
+                        self.start_update(ctx);
+                    }
+                }
+                Some((prog, None)) => {
+                    let got = prog.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1_048_576.0;
+                    ui.add(egui::Spinner::new().size(18.0).color(MUTED));
+                    ui.add_space(8.0);
+                    ui.label(mono(&format!("Downloading {got:.1} MB"), 12.0, FAINT));
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Some((_, Some(err))) => {
+                    let err = err.clone();
+                    ui.label(txt(&err, 13.0, DANGER));
+                    ui.add_space(12.0);
+                    if btn_big(ui, Kind::Primary, Some(ic::ARROW_CLOCKWISE), "Try again").clicked() {
+                        self.start_update(ctx);
+                    }
+                }
+            }
+            ui.add_space(16.0);
+            ui.label(txt("Takes a few seconds. The app closes, updates and opens again by itself", 12.0, FAINT));
+        });
     }
 
     fn push(&mut self, l: Level, t: String) {
@@ -794,7 +918,14 @@ impl App {
             args.push(format!("--max-size={}", s.max_size));
         }
         args.push(format!("--video-bit-rate={}M", s.bitrate));
-        args.push(format!("--max-fps={}", s.fps));
+        // 0 = no cap: follow the phone's own refresh rate (90/120 Hz phones judder when capped at 60)
+        if s.fps > 0 {
+            args.push(format!("--max-fps={}", s.fps));
+        }
+        if s.codec == 1 {
+            args.push("--video-codec=h265".into());
+        }
+        args.push("--hwdec=auto".into());
         // a small playback buffer absorbs Wi-Fi jitter so frames come out evenly spaced
         let wifi = serial.contains(':');
         let buf = match s.buffer {
@@ -805,6 +936,8 @@ impl App {
         if buf > 0 {
             args.push(format!("--video-buffer={buf}"));
         }
+        // present frames in step with the monitor (no tearing, even pacing) unless "Lowest delay"
+        let vsync = if s.buffer == 1 { "0" } else { "1" };
         if !s.audio {
             args.push("--no-audio".into());
         }
@@ -843,6 +976,7 @@ impl App {
             .current_dir(engine_dir())
             .env("ADB", adb_path())
             .env("SCRCPY_ICON_PATH", engine_dir().join("scrcpy.png"))
+            .env("SDL_RENDER_VSYNC", vsync)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1088,6 +1222,49 @@ impl eframe::App for App {
                         }
                     }
                 },
+                Msg::Scan(found) => {
+                    self.scanning = false;
+                    self.scan = Some(found);
+                }
+                Msg::QrDone(r) => {
+                    let keep = matches!(&r, Err(e) if e.is_empty());
+                    match r {
+                        Ok(addr) => {
+                            self.qr = None;
+                            if !addr.is_empty() {
+                                self.remember_ip(&addr);
+                            }
+                            self.toast(Level::Ok, "Paired and connected. Press Mirror on the Android page.".into());
+                            self.last_poll = Instant::now() - Duration::from_secs(10);
+                        }
+                        Err(e) if !keep => {
+                            if let Some(q) = &self.qr {
+                                *q.status.lock().unwrap() = e.clone();
+                                q.done.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            self.push(Level::Err, e);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Msg::Latest(tag) => {
+                    if let Some(t) = tag {
+                        if update::is_newer(&t, update::CURRENT) {
+                            self.push(Level::Warn, format!("Update required: {t}"));
+                            self.update_required = Some(t);
+                        }
+                    }
+                }
+                Msg::UpdateFile(r) => match r {
+                    Ok(file) => match update::run_installer(&file) {
+                        Ok(()) => {
+                            self.stop_ios();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => self.update_dl = Some((Arc::new(Default::default()), Some(e))),
+                    },
+                    Err(e) => self.update_dl = Some((Arc::new(Default::default()), Some(e))),
+                },
                 Msg::AdbReady => {
                     self.adb_ready = true;
                     self.push(Level::Ok, "Engine ready.".into());
@@ -1138,6 +1315,13 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_millis(if self.busy > 0 || self.toast.is_some() { 33 } else { 500 }));
 
+        if self.last_update_check.elapsed() > Duration::from_secs(1800) {
+            self.check_update(ctx);
+        }
+        if self.update_required.is_some() {
+            egui::CentralPanel::default().frame(egui::Frame::none().fill(BG)).show(ctx, |ui| self.page_update(ui, ctx));
+            return;
+        }
         self.sidebar(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin { left: 36.0, right: 36.0, top: 30.0, bottom: 0.0 }))
@@ -1633,6 +1817,142 @@ impl App {
         tip(ui, ic::LIGHTBULB, "Easiest: plug the phone in once and press Go wireless on the Android page. After that, Connect again brings it back in one click.");
         ui.add_space(28.0);
 
+        // ---- phones on this network ----
+        if self.scan.is_none() && !self.scanning && self.adb_ready {
+            self.start_scan(ctx);
+        }
+        ui.horizontal(|ui| {
+            section_label(ui, "Phones on this network");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.scanning {
+                    ui.add(egui::Spinner::new().size(14.0).color(MUTED));
+                    ui.label(txt("Scanning", 12.5, FAINT));
+                } else if btn(ui, Kind::Ghost, Some(ic::ARROWS_CLOCKWISE), "Scan again").clicked() {
+                    self.start_scan(ctx);
+                }
+            });
+        });
+        let connected: Vec<String> = self.devices.iter().map(|d| d.serial.clone()).collect();
+        let found = self.scan.clone().unwrap_or_default();
+        surface_flush(ui, |ui| {
+            if found.is_empty() {
+                row(ui, |ui| {
+                    ui.label(txt(
+                        if self.scanning { "Looking for phones with Wi-Fi debugging on..." } else { "No phones found. Turn on Wireless debugging on the phone, or pair with the QR code below" },
+                        13.0,
+                        MUTED,
+                    ));
+                });
+            }
+            for (i, f) in found.iter().enumerate() {
+                if i > 0 {
+                    divider(ui);
+                }
+                let known_name = f
+                    .serial
+                    .as_ref()
+                    .and_then(|sr| self.s.known.iter().find(|k| &k.id == sr).map(|k| k.name.clone()))
+                    .or_else(|| self.s.known.iter().find(|k| k.last_addr == f.addr).map(|k| k.name.clone()));
+                let is_conn = connected.iter().any(|c| c == &f.addr);
+                row(ui, |ui| {
+                    icon_tile(ui, ic::WIFI_HIGH, 36.0, ACCENT);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(semi(known_name.as_deref().unwrap_or(&f.label), 14.0, TEXT));
+                        let kind = if f.tls { "Wireless debugging" } else { "Wi-Fi adb" };
+                        ui.label(txt(&format!("{kind} · {}", f.addr), 12.5, FAINT));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_conn {
+                            pill(ui, "Connected", SUCCESS);
+                        } else if btn_enabled(ui, self.busy == 0, Kind::Secondary, Some(ic::PLUGS_CONNECTED), "Connect").clicked() {
+                            self.connect_ip(ctx, f.addr.clone());
+                        }
+                    });
+                });
+            }
+        });
+        ui.add_space(30.0);
+
+        // ---- QR pairing ----
+        if self.qr.is_none() && self.adb_ready && std::env::var("RM_TEST_QR").is_ok() {
+            self.start_qr(ctx);
+        }
+        section_label(ui, "Pair with a QR code · Android 11+");
+        surface(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let size = 168.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(rect, 12.0, Color32::from_rgb(245, 245, 245));
+                match &self.qr {
+                    Some(q) if !q.done.load(std::sync::atomic::Ordering::Relaxed) => {
+                        if let Ok(code) = qrcode::QrCode::new(q.payload().as_bytes()) {
+                            let w = code.width();
+                            let cells = code.to_colors();
+                            let inner = rect.shrink(12.0);
+                            let m = inner.width() / w as f32;
+                            for (i, c) in cells.iter().enumerate() {
+                                if *c == qrcode::Color::Dark {
+                                    let x = inner.left() + (i % w) as f32 * m;
+                                    let y = inner.top() + (i / w) as f32 * m;
+                                    p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(m + 0.4)), 0.0, Color32::from_rgb(20, 20, 21));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        p.text(rect.center(), egui::Align2::CENTER_CENTER, ic::QR_CODE, egui::FontId::proportional(56.0), Color32::from_rgb(190, 190, 192));
+                    }
+                }
+                ui.add_space(20.0);
+                ui.vertical(|ui| {
+                    for (i, st) in [
+                        "On the phone: Developer options > Wireless debugging, turn it on",
+                        "Tap \"Pair device with QR code\"",
+                        "Scan this code. Rusty Mirror pairs and connects by itself",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        ui.horizontal(|ui| {
+                            step_num(ui, i + 1);
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(txt(st, 13.5, TEXT)).wrap());
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(10.0);
+                    match &self.qr {
+                        Some(q) => {
+                            let st = q.status.lock().unwrap().clone();
+                            let failed = q.done.load(std::sync::atomic::Ordering::Relaxed);
+                            ui.horizontal(|ui| {
+                                if failed {
+                                    dot(ui, DANGER);
+                                } else {
+                                    ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+                                }
+                                ui.label(txt(&st, 13.0, if failed { DANGER } else { MUTED }));
+                            });
+                            ui.add_space(8.0);
+                            if btn_enabled(ui, self.adb_ready, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), "New code").clicked() {
+                                self.start_qr(ctx);
+                            }
+                            ctx.request_repaint_after(Duration::from_millis(300));
+                        }
+                        None => {
+                            if btn_enabled(ui, self.adb_ready, Kind::Primary, Some(ic::QR_CODE), "Show QR code").clicked() {
+                                self.start_qr(ctx);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(30.0);
+
         section_label(ui, "Connect by address");
         surface(ui, |ui| {
             ui.label(semi("Phone IP address", 14.0, TEXT));
@@ -1663,7 +1983,7 @@ impl App {
         });
         ui.add_space(30.0);
 
-        section_label(ui, "Pair without a cable · Android 11+");
+        section_label(ui, "Pair with a code · Android 11+");
         surface(ui, |ui| {
             for (i, s) in [
                 "On the phone open Developer options > Wireless debugging and turn it on.",
@@ -1708,11 +2028,15 @@ impl App {
             });
             divider(ui);
             setting_row(ui, "Frame rate", "Higher feels smoother, uses more battery.", |ui| {
-                segmented(ui, &mut self.s.fps, &[(30, "30"), (60, "60"), (90, "90"), (120, "120")]);
+                segmented(ui, &mut self.s.fps, &[(0, "Phone's max"), (30, "30"), (60, "60"), (90, "90"), (120, "120")]);
             });
             divider(ui);
-            setting_row(ui, "Playback", "Auto smooths Wi-Fi with a 50 ms buffer", |ui| {
+            setting_row(ui, "Playback", "Auto syncs to your monitor and smooths Wi-Fi", |ui| {
                 segmented(ui, &mut self.s.buffer, &[(0, "Auto"), (1, "Lowest delay"), (2, "Smooth")]);
+            });
+            divider(ui);
+            setting_row(ui, "Codec", "H.265 looks sharper on Wi-Fi; older phones may not support it", |ui| {
+                segmented(ui, &mut self.s.codec, &[(0, "H.264"), (1, "H.265")]);
             });
             divider(ui);
             let q = format!("{} Mbps · 8 is a good default", self.s.bitrate);
