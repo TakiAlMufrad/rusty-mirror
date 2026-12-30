@@ -1,5 +1,5 @@
 //! Rusty Mirror design system: graphite neutrals, one sky-blue accent, Inter 400/500,
-//! hairline borders, no glows. Follows the "unslop" guidelines by Damir Sokolovsky (CC BY 4.0).
+//! hairline borders, no glows.
 
 use eframe::egui::{
     self, epaint, pos2, vec2, Color32, CursorIcon, FontFamily, FontId, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
