@@ -26,7 +26,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const VERSION: &str = "3.1.1";
+const VERSION: &str = "3.1.2";
 
 // ---------- settings ----------
 #[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
@@ -549,6 +549,7 @@ impl App {
             app.s.rev = 2;
         }
         app.check_update(&cc.egui_ctx);
+        wireless::start_listening();
         if app.s.ios_name.trim().is_empty() {
             app.s.ios_name = default_ios_name();
         }
@@ -889,12 +890,22 @@ impl App {
         self.job(ctx, "Pairing", move |tx| {
             let (_, out) = adb(&["pair", &addr, &code], Duration::from_secs(20));
             if out.to_lowercase().contains("successfully paired") {
-                let _ = tx.send(Msg::Toast(
-                    Level::Ok,
-                    "Paired. It usually connects by itself; if not, connect with the IP:port on the Wireless debugging screen.".into(),
-                ));
+                let _ = tx.send(Msg::Log(Level::Ok, "Paired. Connecting...".into()));
+                let host = addr.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_default();
+                match wireless::connect_after_pair(&host, &|_| {}) {
+                    Some(a) => {
+                        let _ = tx.send(Msg::Connected(a.clone()));
+                        let _ = tx.send(Msg::Toast(Level::Ok, format!("Paired and connected ({a}).")));
+                    }
+                    None => {
+                        let _ = tx.send(Msg::Toast(
+                            Level::Warn,
+                            "Paired, but couldn't connect yet. Type the IP:port from the main Wireless debugging screen under Connect by address.".into(),
+                        ));
+                    }
+                }
             } else {
-                let _ = tx.send(Msg::Toast(Level::Err, format!("Pairing failed: {out}")));
+                let _ = tx.send(Msg::Toast(Level::Err, format!("Pairing failed: {}", out.trim())));
             }
         });
         self.pair_code.clear();
